@@ -158,8 +158,17 @@ func TestMaxTokensFor(t *testing.T) {
 // --- endpoints (through the real routing table) ----------------------------
 
 // echoTranslate is a mock llama-server translating to "<target>: <text>".
+// The target is read from the target_lang= line, so the helper keeps
+// working when the system message carries a reference context after the
+// --- separator (format=html).
 func echoTranslate(p chatProbe) (int, string) {
-	target := strings.TrimSuffix(strings.Split(p.System, "target_lang=")[1], "\n---")
+	target := p.System
+	if i := strings.Index(target, "target_lang="); i >= 0 {
+		target = target[i+len("target_lang="):]
+		if j := strings.IndexByte(target, '\n'); j >= 0 {
+			target = target[:j]
+		}
+	}
 	return http.StatusOK, chatCompletionJSON(target + ": " + p.User)
 }
 
@@ -238,30 +247,30 @@ func TestTranslateHTMLFormat(t *testing.T) {
 	ts := newTestServer(t, nil, echoTranslate)
 	_, _, body := postJSON(t, ts.URL+"/translate", "application/json",
 		`{"q":"<p>Hello</p>","source":"en","target":"ja","format":"html"}`)
-	// Decoration is stripped before translation: the model sees "Hello"
-	// (no tags). No markup is restored except line breaks, which become
-	// <br>; a single line therefore comes back as plain text.
-	if got := body["translatedText"]; got != "ja: Hello" {
-		t.Errorf("translatedText = %v, want the flattened text without tags", got)
+	// The cleaned markup goes to the model tags and all; the echo keeps
+	// the element multiset, so the tag-preserving output is adopted and
+	// the <p> survives the translation.
+	if got := body["translatedText"]; got != "ja: <p>Hello</p>" {
+		t.Errorf("translatedText = %v, want the tag-preserving markup", got)
 	}
 }
 
 func TestTranslateHTMLLineBreaks(t *testing.T) {
 	ts := newTestServer(t, nil, echoTranslate)
 
-	// <br> and </p><p> boundaries flatten to newlines, which the model
-	// preserves; they must come back as <br> in the translated HTML.
+	// <br> and </p><p> boundaries stay in the markup the model receives;
+	// the echo preserves the multiset so the output is adopted verbatim.
 	_, _, body := postJSON(t, ts.URL+"/translate", "application/json",
 		`{"q":"<p>RPM v6 approved</p><p>ThinLTO rejected<br>details at the link</p>","source":"en","target":"ja","format":"html"}`)
-	if got := body["translatedText"]; got != "ja: RPM v6 approved<br>ThinLTO rejected<br>details at the link" {
-		t.Errorf("translatedText = %v, want line breaks restored as <br>", got)
+	if got := body["translatedText"]; got != "ja: <p>RPM v6 approved</p><p>ThinLTO rejected<br/>details at the link</p>" {
+		t.Errorf("translatedText = %v, want the tag-preserving markup with <br/>", got)
 	}
 
-	// A blank line (consecutive <br>) survives as an empty line.
+	// A blank line (consecutive <br>) survives in the markup.
 	_, _, body = postJSON(t, ts.URL+"/translate", "application/json",
 		`{"q":"first<br><br>second","source":"en","target":"ja","format":"html"}`)
-	if got := body["translatedText"]; got != "ja: first<br><br>second" {
-		t.Errorf("translatedText = %v, want the blank line kept as <br><br>", got)
+	if got := body["translatedText"]; got != "ja: first<br/><br/>second" {
+		t.Errorf("translatedText = %v, want the blank line kept as <br/><br/>", got)
 	}
 
 	// The output is HTML now: text must be escaped so <br> is the only
@@ -571,13 +580,15 @@ func TestTranslateCharLimitHTML(t *testing.T) {
 
 	// The raw fragment (17 runes with tags) exceeds the limit, but the
 	// flattened text does not: the limit must apply to the stripped text.
+	// The translation itself is tag-preserving now, so the echoed markup
+	// comes back in translatedText.
 	status, _, body := postJSON(t, ts.URL+"/translate", "application/json",
 		`{"q":"<p>abcdefghij</p>","source":"en","target":"ja","format":"html"}`)
 	if status != http.StatusOK {
 		t.Fatalf("status = %d, body = %v, want 200 (tags do not count)", status, body)
 	}
-	if got := body["translatedText"]; got != "ja: abcdefghij" {
-		t.Errorf("translatedText = %v, want %q", got, "ja: abcdefghij")
+	if got := body["translatedText"]; got != "ja: <p>abcdefghij</p>" {
+		t.Errorf("translatedText = %v, want %q", got, "ja: <p>abcdefghij</p>")
 	}
 
 	// Still over the limit once the markup is stripped.

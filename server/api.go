@@ -396,7 +396,7 @@ func (s *server) handleTranslate(w http.ResponseWriter, r *http.Request) {
 			if !htmlHasTranslatableText(text) {
 				return text, false, nil
 			}
-			out, err := s.translateHTML(ctx, text, srcPlamo, tgtPlamo)
+			out, _, err := s.translateHTML(ctx, text, srcPlamo, tgtPlamo)
 			return out, true, err
 		}
 		if !translatable(text) {
