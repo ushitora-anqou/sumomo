@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"regexp"
 	"strings"
 
 	xhtml "golang.org/x/net/html"
@@ -22,23 +21,12 @@ var blockTags = map[string]bool{
 	"thead": true, "tr": true, "ul": true,
 }
 
-// decorationSigil matches a hashtag or mention sigil at the start of a
-// word ("#I", "@user"). Mastodon emits these as decoration around linked
-// text and they only hurt translation. Sigils embedded in a word (C#,
-// user@example.com) are left alone.
-var decorationSigil = regexp.MustCompile(`(^|\s)[#@]`)
-
-// stripDecoration removes hashtag/mention sigils that start a word from
-// plain text ("Hello #I am Tony" → "Hello I am Tony").
-func stripDecoration(text string) string {
-	return decorationSigil.ReplaceAllString(text, "$1")
-}
-
 // htmlToText flattens an HTML fragment to plain text for translation.
-// All markup — the decoration (tags, links, emoji images) — is dropped:
-// block boundaries become newlines and hashtag/mention sigils are
-// stripped, so `<p>Hello <a …>#<span>I am Tony</span></a></p>` yields
-// the single sentence "Hello I am Tony" instead of three fragments.
+// All markup — the tags, links, emoji images — is dropped: block
+// boundaries become newlines. Hashtag/mention sigils and the rest of the
+// text are kept as-is: the translation model is trained on real web
+// content and handles them as part of the sentence, so `<p>Hello
+// <a …>#<span>I am Tony</span></a></p>` yields "Hello #I am Tony".
 func htmlToText(fragment string) string {
 	nodes, err := xhtml.ParseFragment(strings.NewReader(fragment), &xhtml.Node{
 		Type:     xhtml.ElementNode,
@@ -54,7 +42,7 @@ func htmlToText(fragment string) string {
 	for _, n := range nodes {
 		writeText(&b, n)
 	}
-	return stripDecoration(strings.TrimSpace(b.String()))
+	return strings.TrimSpace(b.String())
 }
 
 // writeText appends the text content of n: text nodes verbatim (Node.Data

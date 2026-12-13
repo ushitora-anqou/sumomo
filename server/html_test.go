@@ -40,12 +40,14 @@ func TestHTMLToText(t *testing.T) {
 		// Tags and attributes are decoration and vanish.
 		{`<a href="https://example.com/x" class="x">Link</a> ok`, "Link ok"},
 		{"Hello <img src=\"/emoji/smile.png\" alt=\":smile:\"/> world", "Hello  world"},
-		// Hashtag/mention sigils are stripped when they start a word.
-		{`Hello <a href="https://example.com/tags/x" class="mention hashtag" rel="tag">#<span>I am Tony</span></a>`, "Hello I am Tony"},
-		{"Hello #I am Tony", "Hello I am Tony"},
-		{`<span class="h-card"><a href="https://x/@u" class="u-url mention">@<span>u</span></a></span> hi`, "u hi"},
-		{"#leading and @mid sigils", "leading and mid sigils"},
-		// Sigils inside a word (C#, email) are not decoration.
+		// Hashtag/mention sigils are kept as part of the sentence: the
+		// model is trained on real web content and translates them
+		// along with the text ("@user" stays a mention).
+		{`Hello <a href="https://example.com/tags/x" class="mention hashtag" rel="tag">#<span>I am Tony</span></a>`, "Hello #I am Tony"},
+		{"Hello #I am Tony", "Hello #I am Tony"},
+		{`<span class="h-card"><a href="https://x/@u" class="u-url mention">@<span>u</span></a></span> hi`, "@u hi"},
+		{"#leading and @mid sigils", "#leading and @mid sigils"},
+		// Sigils inside a word (C#, email) are plain text either way.
 		{"C# and user@example.com stay", "C# and user@example.com stay"},
 		// Script/style contents are not text.
 		{"<script>alert(1)</script>ok", "ok"},
@@ -87,10 +89,11 @@ func TestTranslateHTML(t *testing.T) {
 	}
 }
 
-// TestTranslateHTMLStripsDecoration covers the Mastodon shape: hashtag
-// and mention links carry decoration (#/@ sigils, spans, hrefs) that must
-// all vanish before translation, leaving one plain sentence.
-func TestTranslateHTMLStripsDecoration(t *testing.T) {
+// TestTranslateHTMLKeepsDecoration covers the Mastodon shape: hashtag
+// and mention links carry #/@ sigils and spans, and all of it now
+// reaches the model as part of the flattened sentence, so the model can
+// translate "#..." / "@..." as living entities of the text.
+func TestTranslateHTMLKeepsDecoration(t *testing.T) {
 	var sent []string
 	mock := newMockLlama(t, func(p chatProbe) (int, string) {
 		sent = append(sent, p.User)
@@ -103,7 +106,7 @@ func TestTranslateHTMLStripsDecoration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("translateHTML() error: %v", err)
 	}
-	want := "Hello tony, welcome to I am Tony"
+	want := "Hello @tony, welcome to #I am Tony"
 	if len(sent) != 1 || sent[0] != want {
 		t.Errorf("model input = %v, want exactly one call with %q", sent, want)
 	}
@@ -112,10 +115,10 @@ func TestTranslateHTMLStripsDecoration(t *testing.T) {
 	}
 }
 
-// TestTranslatePlainTextStripsDecoration covers format=text input: the
-// sigils are stripped even without markup, and sigils inside a word
-// (email, C#) survive.
-func TestTranslatePlainTextStripsDecoration(t *testing.T) {
+// TestTranslatePlainTextKeepsDecoration covers format=text input: the
+// sigils are part of the sentence and reach the model as-is, including
+// the ones inside a word (email, C#).
+func TestTranslatePlainTextKeepsDecoration(t *testing.T) {
 	var sent []string
 	ts := newTestServer(t, nil, func(p chatProbe) (int, string) {
 		sent = append(sent, p.User)
@@ -123,7 +126,7 @@ func TestTranslatePlainTextStripsDecoration(t *testing.T) {
 	})
 	_, _, body := postJSON(t, ts.URL+"/translate", "application/json",
 		`{"q":["Hello #I am Tony","ping @tony now","C# and user@example.com"],"source":"en","target":"ja"}`)
-	want := []string{"Hello I am Tony", "ping tony now", "C# and user@example.com"}
+	want := []string{"Hello #I am Tony", "ping @tony now", "C# and user@example.com"}
 	for i, w := range want {
 		if body["translatedText"].([]any)[i] != "ja: "+w {
 			t.Errorf("translatedText[%d] = %v, want %q", i, body["translatedText"].([]any)[i], "ja: "+w)
