@@ -122,7 +122,7 @@ $ sumomo --help
   -threads int
     	CPU threads for llama-server (0 = half of logical CPUs, usually the physical core count)
   -translation-suffix string
-    	suffix appended to each translated text (empty = none) (default "(translated by PLaMo)")
+    	suffix appended to each translated text (empty = none) (default "(Translated by PLaMo)")
 ```
 
 モデルファイルが存在しない場合、ファイル名が公式リリースのものと
