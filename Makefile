@@ -5,13 +5,19 @@ NIX ?= nix
 # All targets assume the direnv-loaded dev shell (.envrc: `use flake`),
 # so they run commands directly instead of wrapping them in nix develop.
 
+# go2nix resolves the module hashes from go.sum with a Nix plugin. The
+# dev shell already loads it through NIX_CONFIG; the --option here makes
+# the nix targets work outside the shell as well.
+GO2NIX_PLUGIN = $(shell $(NIX) build --no-link --print-out-paths .#go2nix-nix-plugin 2>/dev/null)/lib/nix/plugins/libgo2nix_plugin.so
+NIX_PLUGIN = --option plugin-files $(GO2NIX_PLUGIN)
+
 ## build: build the Go server binary into bin/sumomo
 build:
 	cd server && go build -o ../bin/sumomo .
 
 ## build-image: build the native-architecture container image archive
 build-image:
-	$(NIX) build .#sumomo-image --print-out-paths --no-link
+	$(NIX) build $(NIX_PLUGIN) .#sumomo-image --print-out-paths --no-link
 
 ## lint: golangci-lint the server sources
 lint:

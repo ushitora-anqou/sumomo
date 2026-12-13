@@ -21,10 +21,17 @@ llama-server client. Known rejection: `pemistahl/lingua-go` for language
 detection (its embedded models would add ~125 MB to the binary for a
 field the translation model auto-detects anyway).
 
-When adding a dependency: update `go.mod`/`go.sum`, then update
-`vendorHash` in `flake.nix` (a dummy hash makes `nix build` report the
-right one), and note that nix only sees git-staged files — `git add`
-before building with nix.
+When adding a dependency, updating `go.mod`/`go.sum` is enough: the server
+builds through go2nix, which resolves the module hashes straight from
+`go.sum` at evaluation time — there is no `vendorHash` to update. The go2nix
+build needs its Nix plugin loaded into the evaluator: the dev shell does that
+via `NIX_CONFIG` (shellHook), and outside the shell every `nix` command takes
+`--option plugin-files <path>` (the Makefile and `scripts/e2e.sh` pass it;
+build the plugin with `nix build --no-link --print-out-paths
+.#go2nix-nix-plugin`). The plugin must match the evaluator's Nix version, so
+the flake rebinds it to `builtins.nixVersion` and CI pins Nix to the 2.34.9
+the plugin builds against by default. Note that nix only sees git-staged
+files — `git add` before building with nix.
 
 ## Commands
 
@@ -76,6 +83,10 @@ deployment/Mastodon integration.
 
 ## CI / Release
 
+- All workflows install Nix pinned to 2.34.9 (`cachix/install-nix-action`
+  with `install_url`), the version the go2nix Nix plugin builds against,
+  then enter the dev shell with the SHA-pinned `nicknovitski/nix-develop`
+  action, which loads the plugin via `NIX_CONFIG`.
 - `ci.yml`: flake check, `make fmt` (must leave no diff), `make lint`,
   `make test`, builds of the server package and the image
 - `e2e.yml`: `make test-e2e` (separate workflow)
@@ -85,7 +96,8 @@ deployment/Mastodon integration.
   them into the final multi-arch tags atomically with
   `docker buildx imagetools create`. The image name/tag is evaluated from the
   flake (`ghcr.io/ushitora-anqou/sumomo`), so rename it there, not in the
-  workflow.
+  workflow. Keep the pinned Nix in step with `nixVersions.nix_2_34` of the
+  nixpkgs input in `flake.lock`.
 
 - Dependabot (`.github/dependabot.yml`): weekly combined updates for Go
   modules, Actions workflows, and flake.lock — all ecosystems share one

@@ -3,25 +3,76 @@
 
   inputs = {
     nixpkgs.url = "https://channels.nixos.org/nixpkgs-unstable/nixexprs.tar.zst";
+    # go2nix builds the Go server without a lockfile: the module hashes
+    # come from go.sum, so a change of go.mod or go.sum alone (a Dependabot
+    # update) builds without a vendorHash to update. Its default builder
+    # needs the go2nix Nix plugin loaded into the evaluator; see
+    # `go2nix-nix-plugin` in packages and the devShell below.
+    go2nix = {
+      url = "github:numtide/go2nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
-  outputs = { self, nixpkgs }:
+  outputs = { self, nixpkgs, go2nix }:
     let
       # Every output exists for both server architectures so that
       # `nix build .#sumomo-image` resolves to the current machine's
       # native system. CI uses this to build the arm64 image natively on
       # arm64 runners (no cross-compilation, no emulation).
       systems = [ "x86_64-linux" "aarch64-linux" ];
-      forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+      forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f system nixpkgs.legacyPackages.${system});
 
-      # Build the Go server for the given (native) package set.
-      # "go install" names the binary after the module path's last
-      # component, which is already "sumomo".
-      sumomoFor = p: p.buildGoModule {
-        name = "sumomo";
-        src = ./server;
-        vendorHash = "sha256-nW4WpgsQBUcfe+FqAOuvUl2rzELeE1BSWCAMn3Phw2s=";
+      # The go2nix Go environment of one system: it compiles the Go
+      # standard library once and hands buildGoApplication the module set
+      # that the Nix plugin resolves from go.sum. CGO stays off in the
+      # scope and in the build below: a stdlib that ships runtime/cgo
+      # makes the linker pick the external linker, which turns the binary
+      # dynamically linked against the Nix glibc; `0` keeps it static, as
+      # the previous buildGoModule build had it.
+      goEnvFor = system: pkgs: go2nix.lib.mkGoEnv {
+        inherit (pkgs) go callPackage;
+        go2nix = go2nix.packages.${system}.go2nix;
+        goEnv = { CGO_ENABLED = "0"; };
       };
+
+      # Build the Go server for the given (native) system.
+      # "go install" names the binary after the module path's last
+      # component, which is already "sumomo". copyPathToStore forces the
+      # git-filtered source onto the store at evaluation time: the go2nix
+      # plugin runs `go list` inside src while the flake evaluates, and
+      # on Nix ≥ 2.35 a lazy-tree path is only a virtual store path that
+      # does not exist on disk yet — the copy makes it real on every
+      # evaluator version.
+      sumomoFor = system: pkgs: (goEnvFor system pkgs).buildGoApplication {
+        pname = "sumomo";
+        version = "0.0.1";
+        src = pkgs.copyPathToStore ./server;
+        CGO_ENABLED = 0;
+      };
+
+      # The go2nix Nix plugin registers `builtins.resolveGoPackages` through
+      # the evaluator's C++ API, so it must be built against the same Nix
+      # version as the evaluator that loads it (an ABI mismatch crashes the
+      # evaluator). go2nix's package pins nixVersions.nix_2_34, so rebind
+      # that attribute to the running evaluator's version; when nixpkgs
+      # does not carry it yet, the pinned 2.34 plugin is the fallback
+      # (CI installs exactly that Nix, see .github/workflows). Note that
+      # `nix build` serves flake evaluations from the eval cache without
+      # regard for the evaluator version: after switching Nix on one
+      # machine, a cached plugin path of the other version can surface
+      # (the load then fails loudly); touch the tree to re-evaluate.
+      pluginFor = system: pkgs:
+        let
+          v = nixpkgs.lib.splitVersion builtins.nixVersion;
+          evaluatorNix = "nix_${builtins.head v}_${builtins.elemAt v 1}";
+          matched = pkgs.nixVersions.${evaluatorNix} or pkgs.nixVersions.nix_2_34;
+        in
+        pkgs.callPackage "${go2nix}/packages/go2nix-nix-plugin/default.nix" {
+          pkgs = pkgs // {
+            nixVersions = pkgs.nixVersions // { nix_2_34 = matched; };
+          };
+        };
 
       # OCI image wrapping the server and llama.cpp. The GGUF model is NOT
       # baked in; mount it at /models and pass --model /models/<file>.gguf.
@@ -62,7 +113,7 @@
       ]);
     in
     {
-      devShells = forAllSystems (pkgs: {
+      devShells = forAllSystems (system: pkgs: {
         # Development shell, loaded via direnv (`use flake` in .envrc).
         # Contains everything the Make targets need, including the E2E
         # tooling (kind/kubectl/helm), so the Makefile can run commands
@@ -79,23 +130,40 @@
             pkgs.jq
             pkgs.curl
             pkgs.openssl
+            # The go2nix Nix plugin, which the shellHook below loads into
+            # the evaluator of every nix command run in this shell.
+            (pluginFor system pkgs)
           ];
+          shellHook = ''
+            # A lockfile-free go2nix build resolves the module hashes from
+            # go.sum with `builtins.resolveGoPackages`, which the Nix plugin
+            # of go2nix-nix-plugin provides. The evaluator loads it from the
+            # `plugin-files` setting: append that line to NIX_CONFIG, keeping
+            # whatever the caller already had there, so that `nix build
+            # .#sumomo` works in this shell. Outside of it, pass
+            # `--option plugin-files <path>` (see the Makefile).
+            export NIX_CONFIG="''${NIX_CONFIG:+$NIX_CONFIG$'\n'}plugin-files = ${pluginFor system pkgs}/lib/nix/plugins/libgo2nix_plugin.so"
+          '';
         };
       });
 
-      packages = forAllSystems (pkgs:
+      packages = forAllSystems (system: pkgs:
         let
-          sumomo = sumomoFor pkgs;
+          sumomo = sumomoFor system pkgs;
         in
         {
           inherit sumomo;
           sumomo-image = sumomoImageFor "latest" pkgs sumomo;
+          # The go2nix Nix plugin, so that the Makefile and the CI
+          # workflows can load it with `--option plugin-files` outside the
+          # dev shell.
+          go2nix-nix-plugin = pluginFor system pkgs;
           default = sumomo;
         });
 
-      apps = forAllSystems (pkgs:
+      apps = forAllSystems (system: pkgs:
         let
-          sumomoDrv = sumomoFor pkgs;
+          sumomoDrv = sumomoFor system pkgs;
         in
         rec {
           # Main: the LibreTranslate-compatible server.

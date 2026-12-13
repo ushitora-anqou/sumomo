@@ -77,7 +77,11 @@ kubectl wait --for=condition=Ready node --all --timeout=300s >/dev/null
 # --- 2. sumomo image ----------------------------------------------------
 log "building and loading the sumomo image"
 IMAGE=ghcr.io/ushitora-anqou/sumomo:latest
-IMG=$(nix build "$ROOT#sumomo-image" --print-out-paths --no-link | tail -1)
+# go2nix needs its Nix plugin loaded into the evaluator; the dev shell
+# exports it through NIX_CONFIG, and --option covers a bare shell.
+PLUGIN="$(nix build --no-link --print-out-paths "$ROOT#go2nix-nix-plugin" | tail -1)"
+IMG=$(nix build --option plugin-files "$PLUGIN/lib/nix/plugins/libgo2nix_plugin.so" \
+  "$ROOT#sumomo-image" --print-out-paths --no-link | tail -1)
 [ -n "$IMG" ] || fail "nix build .#sumomo-image failed"
 docker load < "$IMG" >/dev/null
 kind load docker-image "$IMAGE" --name "$CLUSTER" >/dev/null

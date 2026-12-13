@@ -12,8 +12,18 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
-      - uses: DeterminateSystems/nix-installer-action@v23
-      # Load the dev shell (like direnv does locally) for make test-e2e.
+      # go2nix builds its Nix plugin against the upstream Nix of nixpkgs
+      # (2.34.9). Install that exact release so the plugin's ABI matches;
+      # the hash is the published sha256 of the installer script.
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          install_url: https://releases.nixos.org/nix/nix-2.34.9/install
+          install_sha256: a03ce2e9eaf4ea1560260b9a93e311dbaf589d28fb5c9318f8d9e768ee6339d8
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+      # Load the dev shell (like direnv does locally) for make test-e2e;
+      # its shellHook also loads the go2nix Nix plugin into the evaluator
+      # via NIX_CONFIG, which the image build inside needs.
       - uses: nicknovitski/nix-develop@9be7cfb4b10451d3390a75dc18ad0465bed4932a # v1
       - name: Run e2e test (Mastodon + sumomo on kind)
         run: make test-e2e
