@@ -202,8 +202,12 @@ func logTail(path string, n int) string {
 }
 
 // buildSystemMessage renders the [plamo-translate] settings block that the
-// chat template embedded in the official GGUF understands.
-func buildSystemMessage(sourcePlamo, targetPlamo string) string {
+// chat template embedded in the official GGUF understands. A non-empty
+// context is appended after the --- separator, where the chat template
+// passes it to the model as reference context for interpreting the source
+// text (everything after a --- line is treated as context). An empty
+// context keeps the message byte-identical to the classic form.
+func buildSystemMessage(sourcePlamo, targetPlamo, context string) string {
 	var b strings.Builder
 	b.WriteString("[plamo-translate]\n")
 	if sourcePlamo != "" {
@@ -211,6 +215,10 @@ func buildSystemMessage(sourcePlamo, targetPlamo string) string {
 	}
 	fmt.Fprintf(&b, "target_lang=%s\n", targetPlamo)
 	b.WriteString("---")
+	if context != "" {
+		b.WriteString("\n")
+		b.WriteString(context)
+	}
 	return b.String()
 }
 
@@ -231,10 +239,12 @@ func (l *llamaServer) work() {
 }
 
 // complete queues one translation request and waits for the worker to run
-// it. An empty sourcePlamo lets the model auto-detect the source language.
-// Already-cancelled callers return immediately and a full queue fails fast
-// with errServerBusy instead of waiting.
-func (l *llamaServer) complete(ctx context.Context, text, sourcePlamo, targetPlamo string, temperature float64, maxTokens int) (string, error) {
+// it. An empty sourcePlamo lets the model auto-detect the source language,
+// and a non-empty context is passed as reference context after the ---
+// separator of the system message. Already-cancelled callers return
+// immediately and a full queue fails fast with errServerBusy instead of
+// waiting.
+func (l *llamaServer) complete(ctx context.Context, text, sourcePlamo, targetPlamo, context string, temperature float64, maxTokens int) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -245,7 +255,7 @@ func (l *llamaServer) complete(ctx context.Context, text, sourcePlamo, targetPla
 		req: openai.ChatCompletionNewParams{
 			Model: plamoModel,
 			Messages: []openai.ChatCompletionMessageParamUnion{
-				openai.SystemMessage(buildSystemMessage(sourcePlamo, targetPlamo)),
+				openai.SystemMessage(buildSystemMessage(sourcePlamo, targetPlamo, context)),
 				openai.UserMessage(text),
 			},
 			Temperature: param.NewOpt(temperature),

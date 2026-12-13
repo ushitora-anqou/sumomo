@@ -400,7 +400,7 @@ func (s *server) handleTranslate(w http.ResponseWriter, r *http.Request) {
 		if !translatable(text) {
 			return text, false, nil
 		}
-		out, err := s.llama.complete(ctx, text, srcPlamo, tgtPlamo, 0.0, s.maxTokensFor(text))
+		out, err := s.llama.complete(ctx, text, srcPlamo, tgtPlamo, "", 0.0, s.maxTokensFor(text))
 		return out, true, err
 	}
 
@@ -440,7 +440,7 @@ func (s *server) handleTranslate(w http.ResponseWriter, r *http.Request) {
 			seen := map[string]bool{out: true}
 			alts := []string{}
 			for j := 0; j < req.alternatives; j++ {
-				alt, err := s.llama.complete(ctx, text, srcPlamo, tgtPlamo, 0.7, s.maxTokensFor(text))
+				alt, err := s.llama.complete(ctx, text, srcPlamo, tgtPlamo, "", 0.7, s.maxTokensFor(text))
 				if err != nil {
 					break
 				}

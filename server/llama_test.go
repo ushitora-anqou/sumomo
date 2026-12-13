@@ -20,16 +20,22 @@ import (
 )
 
 func TestBuildSystemMessage(t *testing.T) {
-	got := buildSystemMessage("en", "ja")
+	got := buildSystemMessage("en", "ja", "")
 	want := "[plamo-translate]\nsource_lang=en\ntarget_lang=ja\n---"
 	if got != want {
 		t.Errorf("buildSystemMessage(en, ja) = %q, want %q", got, want)
 	}
 	// An empty source language lets the model auto-detect.
-	got = buildSystemMessage("", "ja")
+	got = buildSystemMessage("", "ja", "")
 	want = "[plamo-translate]\ntarget_lang=ja\n---"
 	if got != want {
 		t.Errorf("buildSystemMessage(\"\", ja) = %q, want %q", got, want)
+	}
+	// A non-empty context is appended after the --- separator.
+	got = buildSystemMessage("en", "ja", "This is a test post.")
+	want = "[plamo-translate]\nsource_lang=en\ntarget_lang=ja\n---\nThis is a test post."
+	if got != want {
+		t.Errorf("buildSystemMessage(en, ja, ctx) = %q, want %q", got, want)
 	}
 }
 
@@ -39,14 +45,14 @@ func TestCompleteSuccess(t *testing.T) {
 		probe = p
 		return http.StatusOK, chatCompletionJSON("  こんにちは  ")
 	})
-	got, err := mock.complete(context.Background(), "Hello", "en", "ja", 0.0, 123)
+	got, err := mock.complete(context.Background(), "Hello", "en", "ja", "", 0.0, 123)
 	if err != nil {
 		t.Fatalf("complete() error: %v", err)
 	}
 	if want := "こんにちは"; got != want {
 		t.Errorf("complete() = %q, want %q (output must be trimmed)", got, want)
 	}
-	if probe.System != buildSystemMessage("en", "ja") {
+	if probe.System != buildSystemMessage("en", "ja", "") {
 		t.Errorf("unexpected system message: %q", probe.System)
 	}
 	if probe.User != "Hello" {
@@ -62,6 +68,33 @@ func TestCompleteSuccess(t *testing.T) {
 	}
 }
 
+// TestCompletePassesContext verifies that a non-empty context reaches the
+// model after the --- separator of the system message, and that an empty
+// context keeps the classic system message.
+func TestCompletePassesContext(t *testing.T) {
+	var probe chatProbe
+	mock := newMockLlama(t, func(p chatProbe) (int, string) {
+		probe = p
+		return http.StatusOK, chatCompletionJSON("x")
+	})
+	if _, err := mock.complete(context.Background(), "Hello", "en", "ja", "ref text", 0, 64); err != nil {
+		t.Fatalf("complete() error: %v", err)
+	}
+	if want := buildSystemMessage("en", "ja", "ref text"); probe.System != want {
+		t.Errorf("system = %q, want %q", probe.System, want)
+	}
+	if !strings.Contains(probe.System, "---\nref text") {
+		t.Errorf("system = %q, want the context after the --- separator", probe.System)
+	}
+
+	if _, err := mock.complete(context.Background(), "Hello", "en", "ja", "", 0, 64); err != nil {
+		t.Fatalf("complete() error: %v", err)
+	}
+	if want := buildSystemMessage("en", "ja", ""); probe.System != want {
+		t.Errorf("system = %q, want the classic form for an empty context", probe.System)
+	}
+}
+
 // TestCompleteForwardsTemperature verifies that the sampling temperature
 // travels through to llama-server (used for the alternatives feature).
 func TestCompleteForwardsTemperature(t *testing.T) {
@@ -70,7 +103,7 @@ func TestCompleteForwardsTemperature(t *testing.T) {
 		gotTemp = p.Temperature
 		return http.StatusOK, chatCompletionJSON("x")
 	})
-	if _, err := mock.complete(context.Background(), "Hello", "en", "ja", 0.7, 64); err != nil {
+	if _, err := mock.complete(context.Background(), "Hello", "en", "ja", "", 0.7, 64); err != nil {
 		t.Fatalf("complete() error: %v", err)
 	}
 	if gotTemp == nil || *gotTemp != 0.7 {
@@ -82,7 +115,7 @@ func TestCompleteUpstreamError(t *testing.T) {
 	mock := newMockLlama(t, func(p chatProbe) (int, string) {
 		return http.StatusServiceUnavailable, chatErrorJSON("model overloaded")
 	})
-	_, err := mock.complete(context.Background(), "Hello", "en", "ja", 0, 64)
+	_, err := mock.complete(context.Background(), "Hello", "en", "ja", "", 0, 64)
 	if err == nil {
 		t.Fatal("complete() succeeded, want an error for an upstream error body")
 	}
@@ -99,7 +132,7 @@ func TestCompleteNoChoices(t *testing.T) {
 	mock := newMockLlama(t, func(p chatProbe) (int, string) {
 		return http.StatusOK, `{"choices":[]}`
 	})
-	if _, err := mock.complete(context.Background(), "Hello", "en", "ja", 0, 64); err == nil {
+	if _, err := mock.complete(context.Background(), "Hello", "en", "ja", "", 0, 64); err == nil {
 		t.Fatal("complete() succeeded, want an error when no choices are returned")
 	}
 }
@@ -110,7 +143,7 @@ func TestCompleteCancelledContext(t *testing.T) {
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := mock.complete(ctx, "Hello", "en", "ja", 0, 64); err == nil {
+	if _, err := mock.complete(ctx, "Hello", "en", "ja", "", 0, 64); err == nil {
 		t.Fatal("complete() succeeded, want an error for a cancelled context")
 	}
 }
@@ -136,7 +169,7 @@ func TestCompleteSerialized(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if _, err := mock.complete(context.Background(), "Hello", "en", "ja", 0, 8); err != nil {
+			if _, err := mock.complete(context.Background(), "Hello", "en", "ja", "", 0, 8); err != nil {
 				t.Errorf("complete() error: %v", err)
 			}
 		}()
@@ -163,20 +196,20 @@ func TestCompleteQueueFullFailsFast(t *testing.T) {
 	// First job: picked up by the worker.
 	firstDone := make(chan error, 1)
 	go func() {
-		_, err := mock.complete(context.Background(), "first", "en", "ja", 0, 8)
+		_, err := mock.complete(context.Background(), "first", "en", "ja", "", 0, 8)
 		firstDone <- err
 	}()
 	<-started
 	// Second job: fills the queue (depth 1).
 	secondDone := make(chan error, 1)
 	go func() {
-		_, err := mock.complete(context.Background(), "second", "en", "ja", 0, 8)
+		_, err := mock.complete(context.Background(), "second", "en", "ja", "", 0, 8)
 		secondDone <- err
 	}()
 	waitForQueueLen(t, mock, 1)
 
 	// Third job: the queue is full, so it must fail fast with 503.
-	_, err := mock.complete(context.Background(), "third", "en", "ja", 0, 8)
+	_, err := mock.complete(context.Background(), "third", "en", "ja", "", 0, 8)
 	var ae *apiError
 	if !asAPIError(err, &ae) {
 		t.Fatalf("error = %v, want errServerBusy", err)
@@ -212,7 +245,7 @@ func TestCompleteSkipsCancelledJobs(t *testing.T) {
 	// First job: occupies the worker.
 	firstDone := make(chan error, 1)
 	go func() {
-		_, err := mock.complete(context.Background(), "first", "en", "ja", 0, 8)
+		_, err := mock.complete(context.Background(), "first", "en", "ja", "", 0, 8)
 		firstDone <- err
 	}()
 	<-started
@@ -220,7 +253,7 @@ func TestCompleteSkipsCancelledJobs(t *testing.T) {
 	deadCtx, cancel := context.WithCancel(context.Background())
 	deadDone := make(chan error, 1)
 	go func() {
-		_, err := mock.complete(deadCtx, "dead", "en", "ja", 0, 8)
+		_, err := mock.complete(deadCtx, "dead", "en", "ja", "", 0, 8)
 		deadDone <- err
 	}()
 	waitForQueueLen(t, mock, 1)

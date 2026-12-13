@@ -100,7 +100,7 @@ func htmlHasTranslatableText(fragment string) bool {
 // collapses to a space.
 func (s *server) translateHTML(ctx context.Context, fragment, srcPlamo, tgtPlamo string) (string, error) {
 	text := htmlToText(fragment)
-	out, err := s.llama.complete(ctx, text, srcPlamo, tgtPlamo, 0.0, s.maxTokensFor(text))
+	out, err := s.llama.complete(ctx, text, srcPlamo, tgtPlamo, "", 0.0, s.maxTokensFor(text))
 	if err != nil {
 		return "", err
 	}
