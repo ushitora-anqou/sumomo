@@ -20,7 +20,7 @@
       sumomoFor = p: p.buildGoModule {
         name = "sumomo";
         src = ./server;
-        vendorHash = "sha256-pfPkHcn+3bWfPcwo2KpZ06srAiG4SCaH3ME3d7xOP3Q=";
+        vendorHash = "sha256-nW4WpgsQBUcfe+FqAOuvUl2rzELeE1BSWCAMn3Phw2s=";
       };
 
       # OCI image wrapping the server and llama.cpp. The GGUF model is NOT
