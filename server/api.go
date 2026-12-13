@@ -262,21 +262,23 @@ func (s *server) checkAPIKey(req *translateRequest) *apiError {
 	return nil
 }
 
-// maxTokensFor picks a generation budget that scales with the input length
-// so long inputs are not cut off at the flag default.
-func (s *server) maxTokensFor(text string) int {
-	est := int(float64(utf8.RuneCountInString(text))*1.2) + 64
-	m := s.cfg.maxTokens
-	if est > m {
-		m = est
+// maxTokensFor picks a generation budget that scales with the input
+// length so long inputs are not cut off at the flag default. All texts
+// sent to the model count (the user message and, for HTML, the reference
+// context), and the budget never lets prompt plus output exceed the
+// context window: the flat 256-token reserve, minus the estimated prompt
+// size, is the hard ceiling.
+func (s *server) maxTokensFor(texts ...string) int {
+	runes := 0
+	for _, t := range texts {
+		runes += utf8.RuneCountInString(t)
 	}
-	if lim := s.cfg.nCtx - 256; m > lim {
-		m = lim
-	}
-	if m < 32 {
-		m = 32
-	}
-	return m
+	est := max(s.cfg.maxTokens, int(float64(runes)*1.2)+64)
+	// ~1.2 tokens per rune (safe for CJK), +96 for the system message
+	// and chat-template overhead.
+	inputEst := int(float64(runes)*1.2) + 96
+	est = min(est, s.cfg.nCtx-256, s.cfg.nCtx-96-inputEst)
+	return max(est, 32)
 }
 
 func (s *server) handleTranslate(w http.ResponseWriter, r *http.Request) {

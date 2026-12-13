@@ -140,6 +140,19 @@ func TestMaxTokensFor(t *testing.T) {
 	if got := tiny.maxTokensFor("Hi"); got != 32 {
 		t.Errorf("maxTokensFor with a tiny context = %d, want the 32 floor", got)
 	}
+	// HTML sends two texts (the markup and the flattened context), so
+	// the budget must cover both — and never let prompt+output exceed
+	// the context window. 1000 + 1000 runes: input estimate is 2496,
+	// so the ceiling is 4096-96-2496 = 1504, below the 512 default and
+	// below the input-scaling estimate (2464) and the flat cap (3840).
+	if got := s.maxTokensFor(long, long); got != 1504 {
+		t.Errorf("maxTokensFor(two long texts) = %d, want 1504 (prompt+output inside n_ctx)", got)
+	}
+	// A small context window with a long input: the floor keeps a
+	// minimal generation budget alive.
+	if got := tiny.maxTokensFor(long); got != 32 {
+		t.Errorf("maxTokensFor(long) with a tiny context = %d, want the 32 floor", got)
+	}
 }
 
 // --- endpoints (through the real routing table) ----------------------------
