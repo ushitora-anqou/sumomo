@@ -61,6 +61,69 @@ func TestHTMLToText(t *testing.T) {
 	}
 }
 
+func TestCleanHTML(t *testing.T) {
+	tests := []struct {
+		in   string
+		want string
+	}{
+		// Script/style elements vanish with their contents.
+		{"<script>alert(1)</script>ok", "ok"},
+		{"<style>a{color:red}</style>ok", "ok"},
+		// Event-handler attributes and javascript: URLs are dropped;
+		// every other attribute stays.
+		{`<a href="https://x/" onclick="evil()">L</a>`, `<a href="https://x/">L</a>`},
+		{`<a href="javascript:evil()">L</a>`, `<a>L</a>`},
+		{`<a href="JaVaScRiPt:evil()">L</a>`, `<a>L</a>`},
+		// Browsers ignore whitespace and control characters inside URL
+		// schemes, so a javascript: URL must be caught with them, too.
+		{"<a href=\"java\t script:evil()\">L</a>", "<a>L</a>"},
+		// Entities round-trip through the parser/renderer.
+		{"<p>a &amp; b &lt; c</p>", "<p>a &amp; b &lt; c</p>"},
+		// The tag structure and the sigils survive untouched.
+		{`<p>Hello <strong>world</strong></p>`, `<p>Hello <strong>world</strong></p>`},
+		{`<a href="https://example.com/tags/x" rel="tag">#<span>IoT</span></a>`, `<a href="https://example.com/tags/x" rel="tag">#<span>IoT</span></a>`},
+		// Void elements are normalized to self-closing form.
+		{"a<br>b", "a<br/>b"},
+		{"plain text", "plain text"},
+	}
+	for _, tt := range tests {
+		if got := cleanHTML(tt.in); got != tt.want {
+			t.Errorf("cleanHTML(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+func TestValidateTranslatedHTML(t *testing.T) {
+	tests := []struct {
+		cleaned string
+		output  string
+		want    bool
+	}{
+		// Matching element multisets with translated text: adopt.
+		{`<p>Hello <strong>world</strong></p>`, `<p>こんにちは、<strong>世界</strong></p>`, true},
+		// Plain text in, plain text out: nothing to mismatch.
+		{"Hello", "こんにちは", true},
+		// A dropped tag rejects.
+		{`<p>Hello <strong>world</strong></p>`, `<p>こんにちは、世界</p>`, false},
+		// An added tag rejects.
+		{`<p>Hello</p>`, `<p>こんにちは<strong>。</strong></p>`, false},
+		// A replaced tag rejects.
+		{`<p>Hello <strong>world</strong></p>`, `<p>こんにちは、<em>世界</em></p>`, false},
+		// A changed count of the same tag rejects (one <br> became two).
+		{"a<br>b", "あ<br/>い<br/>う", false},
+		// Dangerous content rejects even with a matching multiset.
+		{`<p>Hello</p>`, `<p onclick="evil()">こんにちは</p>`, false},
+		{`<p>Hello</p>`, `<p><script>alert(1)</script>こんにちは</p>`, false},
+		{`<a href="https://x/">L</a>`, `<a href="javascript:evil()">リンク</a>`, false},
+	}
+	for _, tt := range tests {
+		cleaned := cleanHTML(tt.cleaned)
+		if got := validateTranslatedHTML(cleaned, tt.output); got != tt.want {
+			t.Errorf("validateTranslatedHTML(%q, %q) = %v, want %v", cleaned, tt.output, got, tt.want)
+		}
+	}
+}
+
 func TestTranslateHTML(t *testing.T) {
 	var sent []string
 	mock := newMockLlama(t, func(p chatProbe) (int, string) {

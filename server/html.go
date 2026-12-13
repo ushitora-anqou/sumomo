@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"maps"
 	"strings"
 
 	xhtml "golang.org/x/net/html"
@@ -21,6 +22,20 @@ var blockTags = map[string]bool{
 	"thead": true, "tr": true, "ul": true,
 }
 
+// parseFragment parses an HTML fragment under a div context. The parser
+// recovers from any input, so ok is false only in pathological cases.
+func parseFragment(fragment string) ([]*xhtml.Node, bool) {
+	nodes, err := xhtml.ParseFragment(strings.NewReader(fragment), &xhtml.Node{
+		Type:     xhtml.ElementNode,
+		DataAtom: atom.Div,
+		Data:     "div",
+	})
+	if err != nil {
+		return nil, false
+	}
+	return nodes, true
+}
+
 // htmlToText flattens an HTML fragment to plain text for translation.
 // All markup — the tags, links, emoji images — is dropped: block
 // boundaries become newlines. Hashtag/mention sigils and the rest of the
@@ -28,12 +43,8 @@ var blockTags = map[string]bool{
 // content and handles them as part of the sentence, so `<p>Hello
 // <a …>#<span>I am Tony</span></a></p>` yields "Hello #I am Tony".
 func htmlToText(fragment string) string {
-	nodes, err := xhtml.ParseFragment(strings.NewReader(fragment), &xhtml.Node{
-		Type:     xhtml.ElementNode,
-		DataAtom: atom.Div,
-		Data:     "div",
-	})
-	if err != nil {
+	nodes, ok := parseFragment(fragment)
+	if !ok {
 		// The parser recovers from any input and virtually never fails;
 		// this is just safety so a broken fragment still translates.
 		return strings.TrimSpace(fragment)
@@ -73,6 +84,164 @@ func writeText(b *strings.Builder, n *xhtml.Node) {
 // translatable content (letters) once flattened to text.
 func htmlHasTranslatableText(fragment string) bool {
 	return translatable(htmlToText(fragment))
+}
+
+// cleanHTML parses an HTML fragment, removes what must never reach the
+// model — script/style elements with their contents, event-handler
+// (on*) attributes and javascript: URLs — and re-renders the markup so
+// entities round-trip. Everything else, hashtag/mention sigils and
+// links included, is kept as-is: the model is trained on real web pages
+// and translates the markup while preserving the tag structure. It
+// returns "" when the fragment cannot be parsed.
+func cleanHTML(fragment string) string {
+	nodes, ok := parseFragment(fragment)
+	if !ok {
+		return ""
+	}
+	var b strings.Builder
+	for _, n := range nodes {
+		if !cleanNode(n) {
+			continue
+		}
+		if err := xhtml.Render(&b, n); err != nil {
+			return ""
+		}
+	}
+	return b.String()
+}
+
+// cleanNode cleans n in place and reports whether to keep it. Text
+// nodes are kept verbatim; script/style elements (and their subtrees)
+// are dropped entirely.
+func cleanNode(n *xhtml.Node) bool {
+	switch n.Type {
+	case xhtml.ElementNode:
+		if n.DataAtom == atom.Script || n.DataAtom == atom.Style {
+			return false
+		}
+		cleanAttrs(n)
+		for c := n.FirstChild; c != nil; {
+			next := c.NextSibling
+			if !cleanNode(c) {
+				n.RemoveChild(c)
+			}
+			c = next
+		}
+		return true
+	case xhtml.TextNode:
+		return true
+	default:
+		return true
+	}
+}
+
+// cleanAttrs drops event-handler attributes and javascript: URLs from
+// an element.
+func cleanAttrs(n *xhtml.Node) {
+	kept := n.Attr[:0]
+	for _, a := range n.Attr {
+		if strings.HasPrefix(strings.ToLower(a.Key), "on") {
+			continue
+		}
+		if isJavaScriptURL(a.Val) {
+			continue
+		}
+		kept = append(kept, a)
+	}
+	n.Attr = kept
+}
+
+// isJavaScriptURL reports whether an attribute value is a javascript:
+// URL. Entities are already decoded by the parser; strip whitespace and
+// control characters (browsers ignore them inside schemes) and compare
+// the prefix case-insensitively.
+func isJavaScriptURL(value string) bool {
+	compact := strings.Map(func(r rune) rune {
+		if r <= 0x20 {
+			return -1
+		}
+		return r
+	}, strings.ToLower(value))
+	return strings.HasPrefix(compact, "javascript:")
+}
+
+// countElements parses the fragment and returns the multiset of its
+// element names (lowercased; the parser normalizes HTML element names
+// but foreign elements may keep their case) plus the node list.
+func countElements(fragment string) (map[string]int, []*xhtml.Node, bool) {
+	nodes, ok := parseFragment(fragment)
+	if !ok {
+		return nil, nil, false
+	}
+	counts := map[string]int{}
+	var walk func(n *xhtml.Node)
+	walk = func(n *xhtml.Node) {
+		if n.Type == xhtml.ElementNode {
+			counts[strings.ToLower(n.Data)]++
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	for _, n := range nodes {
+		walk(n)
+	}
+	return counts, nodes, true
+}
+
+// hasDangerousElements reports whether the nodes contain a script/style
+// element, an event-handler (on*) attribute, or a javascript: URL in
+// any attribute.
+func hasDangerousElements(nodes []*xhtml.Node) bool {
+	var walk func(n *xhtml.Node) bool
+	walk = func(n *xhtml.Node) bool {
+		if n.Type == xhtml.ElementNode {
+			if n.DataAtom == atom.Script || n.DataAtom == atom.Style {
+				return true
+			}
+			for _, a := range n.Attr {
+				if strings.HasPrefix(strings.ToLower(a.Key), "on") {
+					return true
+				}
+				if isJavaScriptURL(a.Val) {
+					return true
+				}
+			}
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			if walk(c) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, n := range nodes {
+		if walk(n) {
+			return true
+		}
+	}
+	return false
+}
+
+// validateTranslatedHTML reports whether the model output can be
+// adopted as tag-preserving markup:
+//  1. it parses,
+//  2. its element-name multiset matches the cleaned input (dropped,
+//     added or replaced tags all mismatch),
+//  3. it contains no dangerous elements or attributes.
+func validateTranslatedHTML(cleaned, output string) bool {
+	want, _, ok := countElements(cleaned)
+	if !ok {
+		return false
+	}
+	got, nodes, ok := countElements(output)
+	if !ok {
+		return false
+	}
+	if !maps.Equal(want, got) {
+		return false
+	}
+	return !hasDangerousElements(nodes)
 }
 
 // translateHTML translates an HTML-formatted text by first stripping all
