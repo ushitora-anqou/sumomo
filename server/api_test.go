@@ -285,6 +285,100 @@ func TestTranslateHTMLLineBreaks(t *testing.T) {
 	}
 }
 
+// TestTranslateHTMLFallbackE2E drives the fallback through the endpoint:
+// the model breaks the markup on the tag-preserving attempt, so the
+// flattened text is retranslated and line breaks come back as <br>.
+func TestTranslateHTMLFallbackE2E(t *testing.T) {
+	var calls int
+	ts := newTestServer(t, nil, func(p chatProbe) (int, string) {
+		calls++
+		return http.StatusOK, chatCompletionJSON("ja: こんにちは")
+	})
+	status, _, body := postJSON(t, ts.URL+"/translate", "application/json",
+		`{"q":"<p>Hello<br>world</p>","source":"en","target":"ja","format":"html"}`)
+	if status != http.StatusOK {
+		t.Fatalf("status = %d, body = %v, want 200", status, body)
+	}
+	if calls != 2 {
+		t.Errorf("model calls = %d, want 2 (tag-preserving attempt plus fallback)", calls)
+	}
+	// The fallback output is the legacy shape: escaped text joined by <br>.
+	if got := body["translatedText"]; got != "ja: こんにちは" {
+		t.Errorf("translatedText = %v, want the fallback translation", got)
+	}
+}
+
+// TestTranslateHTMLAlternativesSkip verifies that format=html
+// alternatives run through the tag-preserving pipeline: a candidate that
+// breaks the markup is skipped, a valid one is adopted.
+func TestTranslateHTMLAlternativesSkip(t *testing.T) {
+	var altCalls int
+	ts := newTestServer(t, nil, func(p chatProbe) (int, string) {
+		if p.Temperature != nil && *p.Temperature == 0 {
+			return http.StatusOK, chatCompletionJSON("<p>こんにちは</p>")
+		}
+		altCalls++
+		if altCalls == 1 {
+			return http.StatusOK, chatCompletionJSON("タグなし") // breaks markup: skipped
+		}
+		return http.StatusOK, chatCompletionJSON("<p>別のこんにちは</p>")
+	})
+	_, _, body := postJSON(t, ts.URL+"/translate", "application/json",
+		`{"q":"<p>Hello</p>","source":"en","target":"ja","format":"html","alternatives":2}`)
+	if got := body["translatedText"]; got != "<p>こんにちは</p>" {
+		t.Errorf("translatedText = %v, want the tag-preserving primary", got)
+	}
+	alts, _ := body["alternatives"].([]any)
+	if len(alts) != 1 || alts[0] != "<p>別のこんにちは</p>" {
+		t.Errorf("alternatives = %v, want only the valid candidate [<p>別のこんにちは</p>]", alts)
+	}
+}
+
+// TestTranslateHTMLTagsKeptLogged verifies the wide event carries one
+// html_tags_kept flag per text for format=html (true when the
+// tag-preserving output was adopted, false on fallback) and nothing for
+// format=text.
+func TestTranslateHTMLTagsKeptLogged(t *testing.T) {
+	buf := captureEvents(t)
+
+	echo := newMockLlama(t, echoTranslate)
+	echoSrv := httptest.NewServer(accessLog(cors((&server{cfg: testConfig(), llama: echo}).routes())))
+	t.Cleanup(echoSrv.Close)
+	postJSON(t, echoSrv.URL+"/translate", "application/json",
+		`{"q":["<p>Hello</p>","<p>Bye</p>"],"source":"en","target":"ja","format":"html"}`)
+
+	flat := newMockLlama(t, func(p chatProbe) (int, string) {
+		return http.StatusOK, chatCompletionJSON("ja: こんにちは")
+	})
+	flatSrv := httptest.NewServer(accessLog(cors((&server{cfg: testConfig(), llama: flat}).routes())))
+	t.Cleanup(flatSrv.Close)
+	postJSON(t, flatSrv.URL+"/translate", "application/json",
+		`{"q":"<p>Hello</p>","source":"en","target":"ja","format":"html"}`)
+
+	text := newMockLlama(t, echoTranslate)
+	textSrv := httptest.NewServer(accessLog(cors((&server{cfg: testConfig(), llama: text}).routes())))
+	t.Cleanup(textSrv.Close)
+	postJSON(t, textSrv.URL+"/translate", "application/json",
+		`{"q":"Hello","source":"en","target":"ja"}`)
+
+	events := decodeEvents(t, buf)
+	if len(events) != 3 {
+		t.Fatalf("got %d events, want 3 (%v)", len(events), events)
+	}
+	batch, fallback, plain := events[0], events[1], events[2]
+	kept, ok := batch["html_tags_kept"].([]any)
+	if !ok || len(kept) != 2 || kept[0] != true || kept[1] != true {
+		t.Errorf("batch html_tags_kept = %v, want [true true]", batch["html_tags_kept"])
+	}
+	kept, ok = fallback["html_tags_kept"].([]any)
+	if !ok || len(kept) != 1 || kept[0] != false {
+		t.Errorf("fallback html_tags_kept = %v, want [false]", fallback["html_tags_kept"])
+	}
+	if _, ok := plain["html_tags_kept"]; ok {
+		t.Errorf("format=text event carries html_tags_kept: %v", plain)
+	}
+}
+
 func TestTranslatePassthroughNonTranslatable(t *testing.T) {
 	called := false
 	ts := newTestServer(t, nil, func(p chatProbe) (int, string) {

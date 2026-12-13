@@ -389,27 +389,45 @@ func (s *server) handleTranslate(w http.ResponseWriter, r *http.Request) {
 	defer close(stopKeepAlive)
 	go stream.keepAlive(r.Context(), stopKeepAlive, s.cfg.keepAliveInterval)
 
-	translateOne := func(text string) (string, bool, error) {
+	// translationResult is what translating one text produced: the text
+	// itself (translated or passed through), whether it is an actual
+	// machine translation (the suffix gate), and — for format=html —
+	// whether the tag-preserving output was adopted rather than the
+	// flat-text fallback.
+	type translationResult struct {
+		text       string
+		translated bool
+		tagsKept   bool
+	}
+
+	translateOne := func(text string) (translationResult, error) {
 		// Non-translatable input (numbers, punctuation only) is returned
 		// unchanged, matching LibreTranslate's behavior.
 		if format == "html" {
 			if !htmlHasTranslatableText(text) {
-				return text, false, nil
+				return translationResult{text: text}, nil
 			}
-			out, _, err := s.translateHTML(ctx, text, srcPlamo, tgtPlamo)
-			return out, true, err
+			out, kept, err := s.translateHTML(ctx, text, srcPlamo, tgtPlamo)
+			if err != nil {
+				return translationResult{}, err
+			}
+			return translationResult{text: out, translated: true, tagsKept: kept}, nil
 		}
 		if !translatable(text) {
-			return text, false, nil
+			return translationResult{text: text}, nil
 		}
 		out, err := s.llama.complete(ctx, text, srcPlamo, tgtPlamo, "", 0.0, s.maxTokensFor(text))
-		return out, true, err
+		if err != nil {
+			return translationResult{}, err
+		}
+		return translationResult{text: out, translated: true}, nil
 	}
 
 	results := make([]string, len(req.texts))
 	altLists := make([][]string, len(req.texts))
+	tagsKept := make([]bool, len(req.texts))
 	for i, text := range req.texts {
-		out, translated, err := translateOne(text)
+		res, err := translateOne(text)
 		if err != nil {
 			if stream.isOpened() {
 				var ae *apiError
@@ -425,20 +443,44 @@ func (s *server) handleTranslate(w http.ResponseWriter, r *http.Request) {
 		}
 		// The suffix marks actual machine translation: pass-through
 		// results (numbers, symbols) are returned as-is, without it.
-		if translated {
+		out := res.text
+		if res.translated {
 			out = s.appendTranslationSuffix(out, format)
 		}
 		results[i] = out
-		if !translated {
+		tagsKept[i] = res.tagsKept
+		if !res.translated {
 			continue
 		}
 		if req.alternatives > 0 {
 			seen := map[string]bool{out: true}
 			alts := []string{}
+			// Alternatives go through the same path as the primary
+			// translation: format=html samples the tag-preserving
+			// pipeline and skips candidates that break the markup
+			// (retrying them as plain text would cost a second
+			// completion per candidate).
+			var p htmlPipeline
+			if format == "html" {
+				p = s.prepareHTML(text)
+			}
 			for j := 0; j < req.alternatives; j++ {
-				alt, err := s.llama.complete(ctx, text, srcPlamo, tgtPlamo, "", 0.7, s.maxTokensFor(text))
-				if err != nil {
-					break
+				var alt string
+				if format == "html" {
+					cand, kept, err := s.completeHTMLTags(ctx, p, srcPlamo, tgtPlamo, 0.7)
+					if err != nil {
+						break
+					}
+					if !kept {
+						continue
+					}
+					alt = cand
+				} else {
+					cand, err := s.llama.complete(ctx, text, srcPlamo, tgtPlamo, "", 0.7, s.maxTokensFor(text))
+					if err != nil {
+						break
+					}
+					alt = cand
 				}
 				if !seen[alt] {
 					seen[alt] = true
@@ -447,6 +489,11 @@ func (s *server) handleTranslate(w http.ResponseWriter, r *http.Request) {
 			}
 			altLists[i] = alts
 		}
+	}
+	// One wide-event attribute for the whole batch reports, per text,
+	// whether its tag structure survived translation (format=html only).
+	if format == "html" {
+		addEventAttrs(r.Context(), slog.Any("html_tags_kept", tagsKept))
 	}
 
 	resp := map[string]any{}
