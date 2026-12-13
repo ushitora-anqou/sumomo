@@ -36,18 +36,33 @@
         goEnv = { CGO_ENABLED = "0"; };
       };
 
+      # The Nix version of the running evaluator, e.g. "2.34.9" -> major
+      # 2, minor 34 (both as strings; nixVersions attributes are named
+      # like nix_2_34).
+      evaluatorVersion = nixpkgs.lib.splitVersion builtins.nixVersion;
+      evaluatorMajor = builtins.head evaluatorVersion;
+      evaluatorMinor = builtins.elemAt evaluatorVersion 1;
+
       # Build the Go server for the given (native) system.
       # "go install" names the binary after the module path's last
-      # component, which is already "sumomo". copyPathToStore forces the
-      # git-filtered source onto the store at evaluation time: the go2nix
-      # plugin runs `go list` inside src while the flake evaluates, and
-      # on Nix ≥ 2.35 a lazy-tree path is only a virtual store path that
-      # does not exist on disk yet — the copy makes it real on every
-      # evaluator version.
+      # component, which is already "sumomo". From Nix 2.35 the evaluator
+      # hands flake sources to Nix expressions as lazy trees: `toString
+      # ./server` yields a virtual store path that does not exist on
+      # disk until something realizes it, and the go2nix plugin runs
+      # `go list` inside src while the flake evaluates. copyPathToStore
+      # forces the copy exactly there (2.34 and older already materialize
+      # the source at eval time); it makes `nix flake check --no-build`
+      # realize the copy, so CI pins Nix 2.34.9 where the branch is not
+      # taken and the check stays build-free.
+      sumomoSrc =
+        if nixpkgs.lib.versionAtLeast builtins.nixVersion "2.35"
+        then pkgs': pkgs'.copyPathToStore ./server
+        else pkgs': ./server;
+
       sumomoFor = system: pkgs: (goEnvFor system pkgs).buildGoApplication {
         pname = "sumomo";
         version = "0.0.1";
-        src = pkgs.copyPathToStore ./server;
+        src = sumomoSrc pkgs;
         CGO_ENABLED = 0;
       };
 
@@ -64,8 +79,7 @@
       # (the load then fails loudly); touch the tree to re-evaluate.
       pluginFor = system: pkgs:
         let
-          v = nixpkgs.lib.splitVersion builtins.nixVersion;
-          evaluatorNix = "nix_${builtins.head v}_${builtins.elemAt v 1}";
+          evaluatorNix = "nix_${evaluatorMajor}_${evaluatorMinor}";
           matched = pkgs.nixVersions.${evaluatorNix} or pkgs.nixVersions.nix_2_34;
         in
         pkgs.callPackage "${go2nix}/packages/go2nix-nix-plugin/default.nix" {
