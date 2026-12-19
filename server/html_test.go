@@ -124,9 +124,9 @@ func TestValidateTranslatedHTML(t *testing.T) {
 	}
 }
 
-// TestPrepareHTML covers the pipeline construction: the flattened text
-// becomes the reference context, and when attaching it would crowd out
-// the generation budget the context is dropped instead.
+// TestPrepareHTML covers the pipeline construction: the flattened text is
+// kept for the fallback, and the generation budget scales with the
+// markup alone.
 func TestPrepareHTML(t *testing.T) {
 	s := &server{cfg: testConfig()}
 
@@ -137,24 +137,8 @@ func TestPrepareHTML(t *testing.T) {
 	if p.flat != "Hello world" {
 		t.Errorf("flat = %q, want %q", p.flat, "Hello world")
 	}
-	if p.context != p.flat {
-		t.Errorf("context = %q, want the flat text as context", p.context)
-	}
-	if p.maxTokens != s.maxTokensFor(p.cleaned, p.flat) {
-		t.Errorf("maxTokens = %d, want %d", p.maxTokens, s.maxTokensFor(p.cleaned, p.flat))
-	}
-
-	// A big fragment in a small context window: attaching the flat text
-	// as context would eat the generation budget, so it is dropped and
-	// the budget matches the markup-only one.
-	tiny := &server{cfg: &config{maxTokens: 512, nCtx: 1024}}
-	long := "<p>" + strings.Repeat("x", 600) + "</p>"
-	p = tiny.prepareHTML(long)
-	if p.context != "" {
-		t.Errorf("context = %q, want it dropped for a crowded budget", p.context)
-	}
-	if p.maxTokens != tiny.maxTokensFor(p.cleaned) {
-		t.Errorf("maxTokens = %d, want %d (markup-only budget)", p.maxTokens, tiny.maxTokensFor(p.cleaned))
+	if p.maxTokens != s.maxTokensFor(p.cleaned) {
+		t.Errorf("maxTokens = %d, want %d", p.maxTokens, s.maxTokensFor(p.cleaned))
 	}
 
 	// An unparseable fragment forces the flat-text fallback: cleaned is
@@ -184,14 +168,13 @@ func TestTranslateHTML(t *testing.T) {
 		t.Fatalf("translateHTML() error: %v", err)
 	}
 	// The cleaned markup goes to the model as the user message, tags
-	// and all; the flattened text rides along as reference context in
-	// the system message after the --- separator.
+	// and all; no reference context is attached to the system message.
 	want := "<p>Hello &amp; bye</p><br/>123"
 	if len(sent) != 1 || sent[0] != want {
 		t.Errorf("model input = %v, want exactly one call with %q", sent, want)
 	}
-	if !strings.Contains(sys, "---\nHello & bye\n\n123") {
-		t.Errorf("system = %q, want the flattened text as context after ---", sys)
+	if wantSys := buildSystemMessage("en", "ja", ""); sys != wantSys {
+		t.Errorf("system = %q, want the classic form %q", sys, wantSys)
 	}
 	// The echo mock preserves the element multiset (p, br), so the
 	// tag-preserving output is adopted verbatim.
@@ -277,8 +260,8 @@ func TestTranslateHTMLUpstreamError(t *testing.T) {
 
 // TestTranslateHTMLFallback covers a model output that breaks the
 // markup: the first (tag-preserving) attempt is discarded and the
-// flattened text is retranslated on the legacy path, without reference
-// context, with line breaks restored as <br>.
+// flattened text is retranslated on the legacy path, with line breaks
+// restored as <br>.
 func TestTranslateHTMLFallback(t *testing.T) {
 	var sent []string
 	var sys []string
@@ -305,8 +288,8 @@ func TestTranslateHTMLFallback(t *testing.T) {
 	if len(sent) != 2 || sent[0] != "<p>Hello <strong>world</strong></p>" || sent[1] != "Hello world" {
 		t.Errorf("model inputs = %v, want the markup first and the flattened text second", sent)
 	}
-	// The fallback call carries no reference context: its system message
-	// is the classic form, byte-identical to buildSystemMessage(…, "").
+	// The fallback call also carries no reference context: both system
+	// messages are the classic form.
 	if want := buildSystemMessage("en", "ja", ""); sys[1] != want {
 		t.Errorf("fallback system = %q, want the classic form %q", sys[1], want)
 	}

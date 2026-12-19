@@ -245,28 +245,20 @@ func validateTranslatedHTML(cleaned, output string) bool {
 }
 
 // htmlPipeline holds everything one HTML translation needs: the cleaned
-// markup sent to the model, the flattened text that serves as both the
-// reference context and the fallback input, the context actually
-// attached to the system message, and the generation budget.
+// markup sent to the model, the flattened text kept as the fallback
+// input, and the generation budget.
 type htmlPipeline struct {
 	// cleaned is the tag-preserving model input; "" when the fragment
 	// could not be parsed, which forces the flat-text fallback.
 	cleaned string
 	// flat is the fragment flattened to plain text.
 	flat string
-	// context is the reference context for the system message
-	// ("" = none).
-	context string
 	// maxTokens is the generation budget for the tag-preserving
 	// attempt.
 	maxTokens int
 }
 
-// prepareHTML builds the pipeline for one HTML fragment. The flattened
-// text is offered to the model as reference context — but only when
-// doing so does not crowd out the generation budget: with the context
-// attached, the budget must be at least what the markup alone would
-// get, otherwise the context is dropped.
+// prepareHTML builds the pipeline for one HTML fragment.
 func (s *server) prepareHTML(fragment string) htmlPipeline {
 	p := htmlPipeline{
 		flat:    htmlToText(fragment),
@@ -275,27 +267,21 @@ func (s *server) prepareHTML(fragment string) htmlPipeline {
 	if p.cleaned == "" {
 		return p // unparseable: the caller falls back to the flat text
 	}
-	p.maxTokens = s.maxTokensFor(p.cleaned, p.flat)
-	if want := s.maxTokensFor(p.cleaned); p.maxTokens < want {
-		p.maxTokens = want
-	} else {
-		p.context = p.flat
-	}
+	p.maxTokens = s.maxTokensFor(p.cleaned)
 	return p
 }
 
 // completeHTMLTags runs one tag-preserving attempt through the
-// pipeline: the cleaned markup goes to the model as the user message
-// with the flattened text as reference context, and the output is
-// validated against the cleaned input. kept=false with a nil error
-// means the model broke the markup and the caller must fall back; an
-// unparseable pipeline (cleaned == "") never keeps tags without calling
-// the model at all.
+// pipeline: the cleaned markup goes to the model as the user message,
+// and the output is validated against the cleaned input. kept=false
+// with a nil error means the model broke the markup and the caller must
+// fall back; an unparseable pipeline (cleaned == "") never keeps tags
+// without calling the model at all.
 func (s *server) completeHTMLTags(ctx context.Context, p htmlPipeline, srcPlamo, tgtPlamo string, temperature float64) (string, bool, error) {
 	if p.cleaned == "" {
 		return "", false, nil
 	}
-	out, err := s.llama.complete(ctx, p.cleaned, srcPlamo, tgtPlamo, p.context, temperature, p.maxTokens)
+	out, err := s.llama.complete(ctx, p.cleaned, srcPlamo, tgtPlamo, "", temperature, p.maxTokens)
 	if err != nil {
 		return "", false, err
 	}
@@ -305,13 +291,12 @@ func (s *server) completeHTMLTags(ctx context.Context, p htmlPipeline, srcPlamo,
 // translateHTML translates an HTML fragment while preserving its tag
 // structure: the model — trained on translating real web pages with
 // their markup intact — receives the cleaned fragment as the user
-// message, with the flattened text as its reference context, and the
-// validated output keeps links, emphasis and hashtag/mention
-// decoration working after translation. When the model output fails
-// validation (wrong element multiset, unsafe content) or the fragment
-// cannot be parsed, the fragment falls back to the legacy path:
-// flatten, translate as plain text, restore line breaks as <br>, so a
-// translation is always returned. The second return value reports
+// message, and the validated output keeps links, emphasis and
+// hashtag/mention decoration working after translation. When the model
+// output fails validation (wrong element multiset, unsafe content) or
+// the fragment cannot be parsed, the fragment falls back to the legacy
+// path: flatten, translate as plain text, restore line breaks as <br>,
+// so a translation is always returned. The second return value reports
 // whether the tag-preserving output was adopted.
 func (s *server) translateHTML(ctx context.Context, fragment, srcPlamo, tgtPlamo string) (string, bool, error) {
 	p := s.prepareHTML(fragment)
@@ -320,8 +305,8 @@ func (s *server) translateHTML(ctx context.Context, fragment, srcPlamo, tgtPlamo
 		return "", false, err
 	}
 	if !kept {
-		// Fallback: translate the flattened text like before, without
-		// reference context, and restore line breaks as <br>.
+		// Fallback: translate the flattened text and restore line breaks
+		// as <br>.
 		out, err = s.llama.complete(ctx, p.flat, srcPlamo, tgtPlamo, "", 0.0, s.maxTokensFor(p.flat))
 		if err != nil {
 			return "", false, err

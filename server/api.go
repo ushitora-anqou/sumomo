@@ -264,10 +264,9 @@ func (s *server) checkAPIKey(req *translateRequest) *apiError {
 
 // maxTokensFor picks a generation budget that scales with the input
 // length so long inputs are not cut off at the flag default. All texts
-// sent to the model count (the user message and, for HTML, the reference
-// context), and the budget never lets prompt plus output exceed the
-// context window: the flat 256-token reserve, minus the estimated prompt
-// size, is the hard ceiling.
+// sent to the model count, and the budget never lets prompt plus output
+// exceed the context window: the flat 256-token reserve, minus the
+// estimated prompt size, is the hard ceiling.
 func (s *server) maxTokensFor(texts ...string) int {
 	runes := 0
 	for _, t := range texts {
